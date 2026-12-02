@@ -1,0 +1,691 @@
+import { isSupabaseConfigured } from '../lib/supabaseClient';
+
+const BEHAVIOR_STORAGE_KEY = 'elitemart_visitor_behavior';
+const VISITOR_ID_KEY = 'elitemart_vid';
+const SESSION_FLAG_KEY = 'elitemart_session_active';
+const MAX_CLICKS = 100;
+const MAX_COPY_EVENTS = 20;
+const MAX_RAGE_CLICKS = 20;
+
+const ECOMMERCE_INTEREST_KEYWORDS = {
+  electronics: 'Electronics & Tech',
+  tv: 'TVs & Home Entertainment',
+  headphones: 'Audio & Headphones',
+  books: 'Books & Literature',
+  clothing: 'Fashion & Apparel',
+  jeans: 'Fashion & Apparel',
+  jacket: 'Fashion & Apparel',
+  home: 'Home & Kitchen',
+  coffee: 'Home & Kitchen',
+  sports: 'Sports & Fitness',
+  basketball: 'Sports & Fitness',
+  tennis: 'Sports & Fitness',
+  beauty: 'Beauty & Skincare',
+  toys: 'Toys & Kids',
+  jewelry: 'Jewelry & Accessories',
+  furniture: 'Furniture & Decor',
+  sofa: 'Furniture & Decor',
+  chair: 'Furniture & Decor',
+  health: 'Health & Wellness',
+  automotive: 'Automotive Care',
+  music: 'Musical Instruments',
+  games: 'Games & Consoles',
+  '/cart': 'Cart Review Intent',
+  '/checkout': 'High Checkout Intent',
+  '/wishlist': 'Wishlist & Saved Items',
+  '/login': 'Account Sign-In Intent',
+  'add to cart': 'Active Cart Addition',
+  'proceed to checkout': 'Checkout Conversion Intent',
+  'place your order': 'Order Purchase Intent',
+};
+
+let recentClickHistory = [];
+
+export function getVisitorId() {
+  if (typeof window === 'undefined') return '';
+
+  let vid = '';
+  try {
+    vid = window.localStorage.getItem(VISITOR_ID_KEY) || '';
+    if (!vid) {
+      vid =
+        'v_' +
+        Math.random().toString(36).substring(2, 11) +
+        Date.now().toString(36);
+      window.localStorage.setItem(VISITOR_ID_KEY, vid);
+      document.cookie = `${VISITOR_ID_KEY}=${vid}; path=/; max-age=31536000; SameSite=Lax`;
+    }
+  } catch {
+    vid = 'v_ephemeral';
+  }
+  return vid;
+}
+
+function extractUtmParams() {
+  if (typeof window === 'undefined') return {};
+  const params = new URLSearchParams(window.location.search);
+  const utm = {};
+  for (const key of [
+    'utm_source',
+    'utm_medium',
+    'utm_campaign',
+    'utm_term',
+    'utm_content',
+  ]) {
+    const val = params.get(key);
+    if (val) utm[key] = val;
+  }
+  return utm;
+}
+
+function createInitialBehavior() {
+  const now = new Date().toISOString();
+  const isMobile =
+    typeof navigator !== 'undefined' && /Mobi|Android|iPhone/i.test(navigator.userAgent);
+
+  return {
+    visitorId: getVisitorId(),
+    sessionStarted: now,
+    lastActive: now,
+    sessionCount: 1,
+    totalTimeOnSiteSeconds: 0,
+    pages: {},
+    clicks: [],
+    rageClicks: [],
+    copyEvents: [],
+    formInteractions: 0,
+    inferredInterests: [],
+    email: undefined,
+    userId: undefined,
+    userName: undefined,
+    referrer: typeof document !== 'undefined' ? document.referrer || 'Direct' : 'Direct',
+    timezone:
+      typeof Intl !== 'undefined'
+        ? Intl.DateTimeFormat().resolvedOptions().timeZone
+        : 'Unknown',
+    utm: extractUtmParams(),
+    device: isMobile ? 'Mobile' : 'Desktop',
+    deviceDetails: null,
+    leadScore: 0,
+    leadTemperature: 'COLD',
+  };
+}
+
+export function getVisitorBehavior() {
+  if (typeof window === 'undefined') return createInitialBehavior();
+  try {
+    const raw = window.localStorage.getItem(BEHAVIOR_STORAGE_KEY);
+    if (!raw) {
+      const initial = createInitialBehavior();
+      saveVisitorBehavior(initial);
+      return initial;
+    }
+    const parsed = JSON.parse(raw);
+    return {
+      ...createInitialBehavior(),
+      ...parsed,
+      pages: parsed.pages || {},
+      clicks: Array.isArray(parsed.clicks) ? parsed.clicks : [],
+      rageClicks: Array.isArray(parsed.rageClicks) ? parsed.rageClicks : [],
+      copyEvents: Array.isArray(parsed.copyEvents) ? parsed.copyEvents : [],
+      inferredInterests: Array.isArray(parsed.inferredInterests)
+        ? parsed.inferredInterests
+        : [],
+    };
+  } catch (err) {
+    console.error('Error reading visitor behavior:', err);
+    return createInitialBehavior();
+  }
+}
+
+export function saveVisitorBehavior(behavior) {
+  if (typeof window === 'undefined') return;
+  try {
+    const scored = calculateLeadScore(behavior);
+    behavior.leadScore = scored.score;
+    behavior.leadTemperature = scored.temperature;
+    behavior.lastActive = new Date().toISOString();
+    window.localStorage.setItem(BEHAVIOR_STORAGE_KEY, JSON.stringify(behavior));
+    window.dispatchEvent(new CustomEvent('elitemart:behavior-updated'));
+  } catch (err) {
+    console.error('Error saving visitor behavior:', err);
+  }
+}
+
+function detectInterest(behavior, text) {
+  if (!text) return;
+  const lower = text.toLowerCase();
+  for (const [keyword, category] of Object.entries(ECOMMERCE_INTEREST_KEYWORDS)) {
+    if (lower.includes(keyword) && !behavior.inferredInterests.includes(category)) {
+      behavior.inferredInterests.push(category);
+    }
+  }
+}
+
+function inferBrandFromModel(model, ua) {
+  const m = (model || '').toUpperCase();
+  const u = (ua || '').toLowerCase();
+
+  if (m.startsWith('V2') || m.startsWith('V1') || u.includes('vivo')) return 'Vivo';
+  if (m.startsWith('SM-') || m.startsWith('GT-') || u.includes('samsung')) return 'Samsung';
+  if (m.startsWith('CPH') || m.startsWith('PEX') || u.includes('oppo')) return 'Oppo';
+  if (m.startsWith('RMX') || u.includes('realme')) return 'Realme';
+  if (
+    m.startsWith('M2') ||
+    m.startsWith('22') ||
+    m.startsWith('23') ||
+    u.includes('xiaomi') ||
+    u.includes('redmi') ||
+    u.includes('poco')
+  ) {
+    return 'Xiaomi / Redmi';
+  }
+  if (m.includes('PIXEL') || u.includes('pixel')) return 'Google Pixel';
+  if (u.includes('oneplus') || m.startsWith('LE2') || m.startsWith('CPH24')) return 'OnePlus';
+  if (u.includes('iphone') || u.includes('ipad') || u.includes('macintosh')) return 'Apple';
+  if (u.includes('windows')) return 'Windows PC';
+  if (u.includes('linux')) return 'Linux PC';
+  return 'Unknown';
+}
+
+function parseBrowserFallback(ua) {
+  const edge = ua.match(/Edg\/([\d.]+)/i);
+  if (edge) return { browser: 'Edge', browserVersion: edge[1] };
+
+  const chrome = ua.match(/Chrome\/([\d.]+)/i);
+  if (chrome && !ua.includes('Edg/')) {
+    return { browser: 'Chrome', browserVersion: chrome[1] };
+  }
+
+  const firefox = ua.match(/Firefox\/([\d.]+)/i);
+  if (firefox) return { browser: 'Firefox', browserVersion: firefox[1] };
+
+  const safari = ua.match(/Version\/([\d.]+).*Safari/i);
+  if (safari) return { browser: 'Safari', browserVersion: safari[1] };
+
+  return { browser: 'Unknown', browserVersion: '' };
+}
+
+export async function detectDeviceInfo() {
+  if (typeof window === 'undefined') {
+    return {
+      type: 'Unknown',
+      brand: 'Unknown',
+      model: 'Unknown',
+      os: 'Unknown',
+      osVersion: '',
+      browser: 'Unknown',
+      browserVersion: '',
+    };
+  }
+
+  const ua = navigator.userAgent || '';
+  const isMobile = /Mobi|Android|iPhone/i.test(ua);
+  const isTablet = /iPad|Tablet/i.test(ua);
+  const type = isTablet ? 'Tablet' : isMobile ? 'Mobile' : 'Desktop';
+
+  let model = 'Unknown';
+  let os = 'Unknown';
+  let osVersion = '';
+  let browser = 'Unknown';
+  let browserVersion = '';
+
+  const uaData = navigator.userAgentData;
+  if (uaData && typeof uaData.getHighEntropyValues === 'function') {
+    try {
+      const hints = await uaData.getHighEntropyValues([
+        'model',
+        'platform',
+        'platformVersion',
+        'fullVersionList',
+      ]);
+
+      model = hints.model || 'Unknown';
+      os = hints.platform || 'Unknown';
+      osVersion = hints.platformVersion || '';
+
+      const brandEntry =
+        (hints.fullVersionList || []).find(
+          (b) => !b.brand.includes('Not') && !b.brand.includes('Chromium')
+        ) || (hints.fullVersionList || [])[0];
+
+      if (brandEntry) {
+        browser = brandEntry.brand;
+        browserVersion = brandEntry.version;
+      }
+    } catch {
+      // Fallback to UA parsing below
+    }
+  }
+
+  if (model === 'Unknown' || !model) {
+    const androidModelMatch = ua.match(/;\s*([^;)]+?)\s+Build\//i);
+    if (androidModelMatch?.[1]) {
+      model = androidModelMatch[1].trim();
+    } else if (/iPhone/i.test(ua)) {
+      model = 'iPhone';
+    } else if (/iPad/i.test(ua)) {
+      model = 'iPad';
+    } else if (/Macintosh/i.test(ua)) {
+      model = 'Mac';
+    } else if (/Windows NT/i.test(ua)) {
+      model = 'Windows PC';
+    }
+  }
+
+  if (os === 'Unknown') {
+    const androidVer = ua.match(/Android\s([\d.]+)/i);
+    const iosVer = ua.match(/OS\s([\d_]+)\slike Mac OS X/i);
+    const winVer = ua.match(/Windows NT\s([\d.]+)/i);
+
+    if (androidVer) {
+      os = 'Android';
+      osVersion = androidVer[1];
+    } else if (iosVer) {
+      os = 'iOS';
+      osVersion = iosVer[1].replace(/_/g, '.');
+    } else if (winVer) {
+      os = 'Windows';
+      osVersion = winVer[1];
+    } else if (/Mac OS X/i.test(ua)) {
+      os = 'macOS';
+    } else if (/Linux/i.test(ua)) {
+      os = 'Linux';
+    }
+  }
+
+  if (browser === 'Unknown') {
+    const parsedBrowser = parseBrowserFallback(ua);
+    browser = parsedBrowser.browser;
+    browserVersion = parsedBrowser.browserVersion;
+  }
+
+  const brand = inferBrandFromModel(model, ua);
+  return { type, brand, model, os, osVersion, browser, browserVersion };
+}
+
+export async function initDeviceAndAttribution() {
+  const behavior = getVisitorBehavior();
+
+  try {
+    if (!window.sessionStorage.getItem(SESSION_FLAG_KEY)) {
+      window.sessionStorage.setItem(SESSION_FLAG_KEY, '1');
+      if (Object.keys(behavior.pages).length > 0) {
+        behavior.sessionCount = (behavior.sessionCount || 1) + 1;
+      }
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+
+  const freshUtm = extractUtmParams();
+  if (Object.keys(freshUtm).length > 0) {
+    behavior.utm = { ...(behavior.utm || {}), ...freshUtm };
+  }
+
+  const details = await detectDeviceInfo();
+  behavior.deviceDetails = details;
+  behavior.device = details.type;
+
+  saveVisitorBehavior(behavior);
+  return behavior;
+}
+
+export function recordPageView(path, title = document.title) {
+  if (!path) return;
+  const behavior = getVisitorBehavior();
+  const now = new Date().toISOString();
+
+  if (behavior.pages[path]) {
+    behavior.pages[path].visitCount += 1;
+    behavior.pages[path].lastVisited = now;
+    if (title) behavior.pages[path].title = title;
+  } else {
+    behavior.pages[path] = {
+      path,
+      title: title || path,
+      visitCount: 1,
+      totalDurationSeconds: 0,
+      maxScrollDepth: 0,
+      firstVisited: now,
+      lastVisited: now,
+    };
+  }
+
+  detectInterest(behavior, path);
+  saveVisitorBehavior(behavior);
+}
+
+export function recordPageDuration(path, seconds) {
+  if (!path || !seconds || seconds <= 0) return;
+  const behavior = getVisitorBehavior();
+  if (!behavior.pages[path]) {
+    recordPageView(path);
+  }
+  const updated = getVisitorBehavior();
+  if (updated.pages[path]) {
+    updated.pages[path].totalDurationSeconds += seconds;
+  }
+  updated.totalTimeOnSiteSeconds = (updated.totalTimeOnSiteSeconds || 0) + seconds;
+  saveVisitorBehavior(updated);
+}
+
+export function recordScrollDepth(path, depthPercent) {
+  if (!path) return;
+  const clamped = Math.max(0, Math.min(100, Math.round(depthPercent)));
+  const behavior = getVisitorBehavior();
+  if (!behavior.pages[path]) return;
+
+  if (clamped > (behavior.pages[path].maxScrollDepth || 0)) {
+    behavior.pages[path].maxScrollDepth = clamped;
+    saveVisitorBehavior(behavior);
+  }
+}
+
+export function recordButtonClick({ text, elementId, elementClass, targetUrl, page }) {
+  const behavior = getVisitorBehavior();
+  const timestamp = new Date().toISOString();
+  const cleanText = (text || 'Icon/Unnamed Action').trim().substring(0, 80);
+
+  behavior.clicks.push({
+    text: cleanText,
+    elementId,
+    elementClass,
+    targetUrl,
+    page,
+    timestamp,
+  });
+
+  if (behavior.clicks.length > MAX_CLICKS) {
+    behavior.clicks = behavior.clicks.slice(-MAX_CLICKS);
+  }
+
+  // Rage click detection: 3+ clicks on same label within 1.5s
+  const nowMs = Date.now();
+  recentClickHistory = recentClickHistory.filter(
+    (c) => nowMs - c.time <= 1500
+  );
+  recentClickHistory.push({ label: cleanText, page, time: nowMs });
+  const sameLabelCount = recentClickHistory.filter(
+    (c) => c.label === cleanText && c.page === page
+  ).length;
+
+  if (sameLabelCount === 3) {
+    behavior.rageClicks.push({
+      text: cleanText,
+      page,
+      count: sameLabelCount,
+      timestamp,
+    });
+    if (behavior.rageClicks.length > MAX_RAGE_CLICKS) {
+      behavior.rageClicks = behavior.rageClicks.slice(-MAX_RAGE_CLICKS);
+    }
+  }
+
+  detectInterest(behavior, `${cleanText} ${targetUrl || ''} ${page}`);
+  saveVisitorBehavior(behavior);
+}
+
+export function recordCopyEvent(copiedText, page) {
+  const trimmed = (copiedText || '').trim().substring(0, 120);
+  if (!trimmed) return;
+
+  const behavior = getVisitorBehavior();
+  behavior.copyEvents.push({
+    text: trimmed,
+    page,
+    timestamp: new Date().toISOString(),
+  });
+  if (behavior.copyEvents.length > MAX_COPY_EVENTS) {
+    behavior.copyEvents = behavior.copyEvents.slice(-MAX_COPY_EVENTS);
+  }
+  saveVisitorBehavior(behavior);
+}
+
+export function recordFormInteraction() {
+  const behavior = getVisitorBehavior();
+  behavior.formInteractions = (behavior.formInteractions || 0) + 1;
+  saveVisitorBehavior(behavior);
+}
+
+export function linkAuthenticatedUser(user) {
+  if (!user) return;
+  const behavior = getVisitorBehavior();
+  behavior.userId = user.id;
+  behavior.email = user.email;
+  behavior.userName = user.fullName;
+  saveVisitorBehavior(behavior);
+}
+
+export async function captureVisitorEmail(email) {
+  const trimmed = (email || '').trim();
+  if (!trimmed) return { sent: false, reason: 'Email is required' };
+  const behavior = getVisitorBehavior();
+  behavior.email = trimmed;
+  saveVisitorBehavior(behavior);
+  syncBehaviorWithSupabase({ keepalive: true });
+  return sendVisitorDossierEmail({
+    email: trimmed,
+    reason: 'First-Visit Deal Signup',
+    onceKey: `email_${trimmed.toLowerCase()}`,
+  });
+}
+
+export async function sendVisitorDossierEmail({
+  email,
+  reason = 'Visitor Dossier',
+  order = null,
+  onceKey = null,
+} = {}) {
+  if (typeof window === 'undefined') {
+    return { sent: false, reason: 'Browser context required' };
+  }
+
+  if (onceKey) {
+    try {
+      const sentFlag = window.localStorage.getItem(
+        `elitemart_dossier_sent_${onceKey}`
+      );
+      if (sentFlag) {
+        return { sent: false, skipped: true, reason: 'Already sent' };
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  const behavior = getVisitorBehavior();
+  if (email && !behavior.email) {
+    behavior.email = email;
+    saveVisitorBehavior(behavior);
+  }
+
+  const html = generateBehaviorHtml(behavior);
+
+  try {
+    const response = await fetch('/api/visitors', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'capture_email',
+        email: email || behavior.email || '',
+        reason,
+        order,
+        behavior,
+        html,
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && data.ok) {
+      if (onceKey) {
+        try {
+          window.localStorage.setItem(
+            `elitemart_dossier_sent_${onceKey}`,
+            new Date().toISOString()
+          );
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      return { sent: true, id: data.id, to: data.to };
+    }
+    return { sent: false, reason: data.error || `HTTP ${response.status}` };
+  } catch (err) {
+    return { sent: false, reason: err?.message || 'Network error' };
+  }
+}
+
+export function calculateLeadScore(behavior) {
+  let score = 0;
+
+  const pageEntries = Object.values(behavior.pages || {});
+  score += Math.min(20, pageEntries.length * 4);
+
+  const timeOnSite = behavior.totalTimeOnSiteSeconds || 0;
+  if (timeOnSite >= 120) score += 20;
+  else if (timeOnSite >= 45) score += 12;
+  else if (timeOnSite >= 15) score += 5;
+
+  const maxScroll = pageEntries.reduce(
+    (max, p) => Math.max(max, p.maxScrollDepth || 0),
+    0
+  );
+  if (maxScroll >= 75) score += 10;
+  else if (maxScroll >= 40) score += 5;
+
+  score += Math.min(15, (behavior.clicks?.length || 0) * 1.5);
+  score += Math.min(10, (behavior.formInteractions || 0) * 3);
+  score += Math.min(5, (behavior.copyEvents?.length || 0) * 2);
+
+  const visitedPaths = Object.keys(behavior.pages || {}).join(' ').toLowerCase();
+  if (visitedPaths.includes('/checkout')) score += 25;
+  else if (visitedPaths.includes('/cart')) score += 15;
+  else if (visitedPaths.includes('/wishlist')) score += 10;
+  else if (visitedPaths.includes('/products/')) score += 8;
+
+  if ((behavior.sessionCount || 1) > 1) score += 10;
+  if (behavior.email) score += 10;
+
+  const capped = Math.min(100, Math.round(score));
+  const temperature = capped >= 60 ? 'HOT' : capped >= 30 ? 'WARM' : 'COLD';
+
+  return { score: capped, temperature };
+}
+
+export function generateBehaviorHtml(behavior) {
+  const d = behavior.deviceDetails;
+  const deviceLabel = d
+    ? `${d.brand} ${d.model} (${d.os} ${d.osVersion}) • ${d.browser} ${d.browserVersion}`.trim()
+    : behavior.device || 'Unknown';
+
+  const pagesRows = Object.values(behavior.pages || {})
+    .map(
+      (p) => `
+      <tr>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${p.path}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${p.visitCount}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${p.totalDurationSeconds}s</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${p.maxScrollDepth || 0}%</td>
+      </tr>`
+    )
+    .join('');
+
+  const clickRows = (behavior.clicks || [])
+    .slice(-15)
+    .reverse()
+    .map(
+      (c) => `
+      <li><strong>[${new Date(c.timestamp).toLocaleTimeString()}]</strong> "${c.text}" on <code>${c.page}</code>${c.targetUrl ? ` &rarr; ${c.targetUrl}` : ''}</li>`
+    )
+    .join('');
+
+  const interestsBadges = (behavior.inferredInterests || [])
+    .map(
+      (interest) =>
+        `<span style="display:inline-block;padding:4px 10px;margin:2px;background:#e0e7ff;color:#3730a3;border-radius:999px;font-size:12px;">${interest}</span>`
+    )
+    .join('');
+
+  const tempBadge =
+    behavior.leadTemperature === 'HOT'
+      ? '🔥 HOT'
+      : behavior.leadTemperature === 'WARM'
+        ? '⚡ WARM'
+        : '❄️ COLD';
+
+  return `
+    <div style="font-family:Arial,sans-serif;color:#1e293b;max-width:720px;margin:0 auto;padding:20px;border:1px solid #cbd5e1;border-radius:12px;">
+      <h2 style="margin-top:0;">Elite Mart Visitor Audit Dossier (${tempBadge} — ${behavior.leadScore}/100)</h2>
+      <p><strong>Visitor ID:</strong> ${behavior.visitorId} | <strong>Sessions:</strong> ${behavior.sessionCount}</p>
+      <p><strong>Identified User:</strong> ${behavior.userName || 'Guest'} (${behavior.email || 'Anonymous'})</p>
+      <p><strong>Device:</strong> ${deviceLabel}</p>
+      <p><strong>Active Time:</strong> ${behavior.totalTimeOnSiteSeconds}s | <strong>Referrer:</strong> ${behavior.referrer || 'Direct'} | <strong>Timezone:</strong> ${behavior.timezone || 'Unknown'}</p>
+      <div style="margin:12px 0;"><strong>Detected Interests:</strong><br/>${interestsBadges || 'None detected yet'}</div>
+      <h3>Pages Visited</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead>
+          <tr style="background:#f1f5f9;">
+            <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Path</th>
+            <th style="padding:8px;border:1px solid #cbd5e1;">Visits</th>
+            <th style="padding:8px;border:1px solid #cbd5e1;">Duration</th>
+            <th style="padding:8px;border:1px solid #cbd5e1;">Max Scroll</th>
+          </tr>
+        </thead>
+        <tbody>${pagesRows}</tbody>
+      </table>
+      <h3 style="margin-top:16px;">Recent Clicks (Latest 15)</h3>
+      <ul style="font-size:13px;line-height:1.6;">${clickRows || '<li>No clicks recorded</li>'}</ul>
+    </div>
+  `.trim();
+}
+
+export async function syncBehaviorWithSupabase({ keepalive = false } = {}) {
+  if (!isSupabaseConfigured || typeof window === 'undefined') {
+    return { synced: false, reason: 'Supabase not configured' };
+  }
+
+  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
+  const supabaseKey = (
+    import.meta.env.VITE_SUPABASE_ANON_KEY ||
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
+  )?.trim();
+
+  if (!supabaseUrl || !supabaseKey) {
+    return { synced: false, reason: 'Missing Supabase credentials' };
+  }
+
+  const behavior = getVisitorBehavior();
+
+  try {
+    const response = await fetch(
+      `${supabaseUrl}/rest/v1/visitor_audits?on_conflict=visitor_id`,
+      {
+        method: 'POST',
+        keepalive,
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          visitor_id: behavior.visitorId,
+          user_id: behavior.userId || null,
+          user_email: behavior.email || null,
+          lead_score: behavior.leadScore,
+          lead_temperature: behavior.leadTemperature,
+          device_label: behavior.deviceDetails
+            ? `${behavior.deviceDetails.brand} ${behavior.deviceDetails.model}`.trim()
+            : behavior.device,
+          behavior_payload: behavior,
+          updated_at: new Date().toISOString(),
+        }),
+      }
+    );
+
+    return { synced: response.ok, status: response.status };
+  } catch (err) {
+    return { synced: false, reason: err?.message || 'Sync error' };
+  }
+}
