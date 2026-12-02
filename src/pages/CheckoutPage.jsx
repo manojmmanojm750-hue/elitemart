@@ -183,7 +183,8 @@ export function CheckoutPage() {
         <div className="verified-user-info">
           <i className="fas fa-shield-alt" />
           <span>
-            Verified Google account: <strong>{user?.email}</strong>
+            Verified {user?.provider === 'google' ? 'Google' : 'Email'} account:{' '}
+            <strong>{user?.email}</strong>
           </span>
         </div>
         <button

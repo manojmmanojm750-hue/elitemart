@@ -43,7 +43,7 @@ export function ProfileSidebar({ profile, activeTab, onSelectTab }) {
         {user?.emailVerified && (
           <span className="verified-badge">
             <i className="fas fa-check-circle" />
-            Google Verified
+            {user.provider === 'google' ? 'Google Verified' : 'Email Verified'}
           </span>
         )}
       </div>

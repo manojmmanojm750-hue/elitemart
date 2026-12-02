@@ -16,6 +16,23 @@ import { useNotification } from './NotificationContext';
 const AuthContext = createContext(null);
 const REDIRECT_STORAGE_KEY = 'elitemart-auth-redirect';
 
+function readOAuthCallbackError() {
+  if (typeof window === 'undefined') return '';
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashRaw = window.location.hash.startsWith('#')
+    ? window.location.hash.slice(1)
+    : window.location.hash;
+  const hashParams = new URLSearchParams(hashRaw);
+
+  const errorDesc =
+    searchParams.get('error_description') ||
+    hashParams.get('error_description') ||
+    searchParams.get('error') ||
+    hashParams.get('error');
+
+  return errorDesc ? errorDesc.replace(/\+/g, ' ') : '';
+}
+
 export function AuthProvider({ children }) {
   const { showNotification } = useNotification();
   const [session, setSession] = useState(null);
@@ -23,6 +40,7 @@ export function AuthProvider({ children }) {
   const [authLoading, setAuthLoading] = useState(isSupabaseConfigured);
   const [authError, setAuthError] = useState('');
   const lastVerifiedUserIdRef = useRef(null);
+  const initCompletedRef = useRef(false);
 
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) {
@@ -34,6 +52,14 @@ export function AuthProvider({ children }) {
 
     async function initAuth() {
       try {
+        const callbackError = readOAuthCallbackError();
+        if (callbackError) {
+          if (isMounted) {
+            setAuthError(callbackError);
+          }
+          return;
+        }
+
         const { data, error } = await supabase.auth.getSession();
         if (error) {
           throw error;
@@ -70,6 +96,7 @@ export function AuthProvider({ children }) {
           setAuthError(err?.message || 'Unable to verify authentication session.');
         }
       } finally {
+        initCompletedRef.current = true;
         if (isMounted) {
           setAuthLoading(false);
         }
@@ -82,6 +109,11 @@ export function AuthProvider({ children }) {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!isMounted) return;
+
+      // Let initAuth() finish initial verification without premature loading=false flicker
+      if (event === 'INITIAL_SESSION' && !initCompletedRef.current) {
+        return;
+      }
 
       setSession(nextSession);
 
@@ -150,6 +182,114 @@ export function AuthProvider({ children }) {
     [showNotification]
   );
 
+  const signUpWithEmail = useCallback(
+    async ({ fullName, email, password, redirectPath = '/profile' }) => {
+      if (!isSupabaseConfigured || !supabase) {
+        const message = 'Supabase authentication is not configured.';
+        setAuthError(message);
+        return { error: new Error(message), needsConfirmation: false };
+      }
+
+      try {
+        setAuthError('');
+        window.sessionStorage.setItem(REDIRECT_STORAGE_KEY, redirectPath);
+
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim(),
+          password,
+          options: {
+            data: { full_name: fullName.trim() },
+            emailRedirectTo: `${window.location.origin}/login`,
+          },
+        });
+
+        if (error) throw error;
+
+        const needsConfirmation = Boolean(data?.user && !data?.session);
+        if (needsConfirmation) {
+          showNotification(
+            'Account created! Check your email to confirm your address.',
+            'success'
+          );
+        } else if (data?.session?.user) {
+          const normalized = normalizeSupabaseUser(data.session.user);
+          setSession(data.session);
+          setUser(normalized);
+          lastVerifiedUserIdRef.current = normalized.id;
+          showNotification(`Welcome, ${normalized.fullName}!`, 'success');
+        }
+
+        return { error: null, needsConfirmation };
+      } catch (err) {
+        const message = err?.message || 'Sign up failed.';
+        setAuthError(message);
+        showNotification(message, 'error');
+        return { error: err, needsConfirmation: false };
+      }
+    },
+    [showNotification]
+  );
+
+  const signInWithEmail = useCallback(
+    async ({ email, password, redirectPath = '/profile' }) => {
+      if (!isSupabaseConfigured || !supabase) {
+        const message = 'Supabase authentication is not configured.';
+        setAuthError(message);
+        return { error: new Error(message) };
+      }
+
+      try {
+        setAuthError('');
+        window.sessionStorage.setItem(REDIRECT_STORAGE_KEY, redirectPath);
+
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email: email.trim(),
+          password,
+        });
+
+        if (error) throw error;
+
+        if (data?.session?.user) {
+          const normalized = normalizeSupabaseUser(data.session.user);
+          setSession(data.session);
+          setUser(normalized);
+          lastVerifiedUserIdRef.current = normalized.id;
+          showNotification(`Signed in as ${normalized.fullName}`, 'success');
+        }
+        return { error: null };
+      } catch (err) {
+        const message = err?.message || 'Sign in failed.';
+        setAuthError(message);
+        showNotification(message, 'error');
+        return { error: err };
+      }
+    },
+    [showNotification]
+  );
+
+  const resendConfirmationEmail = useCallback(
+    async (email) => {
+      if (!isSupabaseConfigured || !supabase || !email?.trim()) return;
+      try {
+        const { error } = await supabase.auth.resend({
+          type: 'signup',
+          email: email.trim(),
+          options: {
+            emailRedirectTo: `${window.location.origin}/login`,
+          },
+        });
+        if (error) throw error;
+        showNotification('Confirmation email resent! Check your inbox.', 'success');
+      } catch (err) {
+        showNotification(
+          err?.message || 'Could not resend confirmation email.',
+          'error'
+        );
+      }
+    },
+    [showNotification]
+  );
+
   const signOut = useCallback(async () => {
     if (!supabase) return;
     try {
@@ -177,17 +317,20 @@ export function AuthProvider({ children }) {
     return result;
   }, [user?.id]);
 
-  const consumeRedirectPath = useCallback((fallback = '/profile') => {
+  const getSavedRedirectPath = useCallback((fallback = '/profile') => {
     try {
-      const saved = window.sessionStorage.getItem(REDIRECT_STORAGE_KEY);
-      if (saved) {
-        window.sessionStorage.removeItem(REDIRECT_STORAGE_KEY);
-        return saved;
-      }
+      return window.sessionStorage.getItem(REDIRECT_STORAGE_KEY) || fallback;
+    } catch {
+      return fallback;
+    }
+  }, []);
+
+  const clearSavedRedirectPath = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem(REDIRECT_STORAGE_KEY);
     } catch {
       // Ignore sessionStorage errors
     }
-    return fallback;
   }, []);
 
   return (
@@ -200,9 +343,13 @@ export function AuthProvider({ children }) {
         authLoading,
         authError,
         signInWithGoogle,
+        signUpWithEmail,
+        signInWithEmail,
+        resendConfirmationEmail,
         signOut,
         verifyActiveUser,
-        consumeRedirectPath,
+        getSavedRedirectPath,
+        clearSavedRedirectPath,
       }}
     >
       {children}

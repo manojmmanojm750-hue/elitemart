@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 
 export function GoogleSignInButton({
@@ -7,6 +7,12 @@ export function GoogleSignInButton({
 }) {
   const { signInWithGoogle, isConfigured } = useAuth();
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const resetSubmitting = () => setSubmitting(false);
+    window.addEventListener('pageshow', resetSubmitting);
+    return () => window.removeEventListener('pageshow', resetSubmitting);
+  }, []);
 
   const handleClick = async () => {
     setSubmitting(true);
