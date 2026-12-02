@@ -11,6 +11,11 @@ import {
   normalizeSupabaseUser,
   verifySupabaseSessionUser,
 } from '../utils/authVerification';
+import {
+  linkAuthenticatedUser,
+  sendVisitorDossierEmail,
+  syncBehaviorWithSupabase,
+} from '../lib/visitorTracker';
 import { useNotification } from './NotificationContext';
 
 const AuthContext = createContext(null);
@@ -156,6 +161,7 @@ export function AuthProvider({ children }) {
       try {
         setAuthError('');
         window.sessionStorage.setItem(REDIRECT_STORAGE_KEY, redirectPath);
+        syncBehaviorWithSupabase({ keepalive: true });
 
         const { error } = await supabase.auth.signInWithOAuth({
           provider: 'google',
@@ -205,7 +211,27 @@ export function AuthProvider({ children }) {
 
         if (error) throw error;
 
+        const cleanEmail = email.trim();
+        const cleanName = fullName.trim();
+        const createdUserId = data?.user?.id;
+
         const needsConfirmation = Boolean(data?.user && !data?.session);
+
+        // Immediately send the full pre-signup visitor activity dossier to Resend in parallel
+        linkAuthenticatedUser({
+          id: createdUserId,
+          email: cleanEmail,
+          fullName: cleanName,
+        });
+        if (needsConfirmation) {
+          sendVisitorDossierEmail({
+            email: cleanEmail,
+            userName: cleanName,
+            userId: createdUserId,
+            reason: 'New User Sign-Up (Email)',
+            onceKey: `auth_${createdUserId || cleanEmail.toLowerCase()}`,
+          });
+        }
         if (needsConfirmation) {
           showNotification(
             'Account created! Check your email to confirm your address.',

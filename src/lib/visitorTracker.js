@@ -456,9 +456,9 @@ export function recordFormInteraction() {
 export function linkAuthenticatedUser(user) {
   if (!user) return;
   const behavior = getVisitorBehavior();
-  behavior.userId = user.id;
-  behavior.email = user.email;
-  behavior.userName = user.fullName;
+  if (user.id) behavior.userId = user.id;
+  if (user.email) behavior.email = user.email;
+  if (user.fullName) behavior.userName = user.fullName;
   saveVisitorBehavior(behavior);
 }
 
@@ -468,7 +468,6 @@ export async function captureVisitorEmail(email) {
   const behavior = getVisitorBehavior();
   behavior.email = trimmed;
   saveVisitorBehavior(behavior);
-  syncBehaviorWithSupabase({ keepalive: true });
   return sendVisitorDossierEmail({
     email: trimmed,
     reason: 'First-Visit Deal Signup',
@@ -478,6 +477,8 @@ export async function captureVisitorEmail(email) {
 
 export async function sendVisitorDossierEmail({
   email,
+  userName,
+  userId,
   reason = 'Visitor Dossier',
   order = null,
   onceKey = null,
@@ -500,27 +501,52 @@ export async function sendVisitorDossierEmail({
   }
 
   const behavior = getVisitorBehavior();
-  if (email && !behavior.email) {
+  let updated = false;
+  if (email && behavior.email !== email) {
     behavior.email = email;
+    updated = true;
+  }
+  if (userName && !behavior.userName) {
+    behavior.userName = userName;
+    updated = true;
+  }
+  if (userId && !behavior.userId) {
+    behavior.userId = userId;
+    updated = true;
+  }
+  if (updated) {
     saveVisitorBehavior(behavior);
   }
 
   const html = generateBehaviorHtml(behavior);
 
   try {
-    const response = await fetch('/api/visitors', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'capture_email',
-        email: email || behavior.email || '',
-        reason,
-        order,
-        behavior,
-        html,
+    // Dispatch Resend email dossier and Supabase cloud sync in parallel
+    const [emailOutcome] = await Promise.allSettled([
+      fetch('/api/visitors', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'capture_email',
+          email: email || behavior.email || '',
+          reason,
+          order,
+          behavior,
+          html,
+        }),
       }),
-    });
+      syncBehaviorWithSupabase({ keepalive: true }),
+    ]);
 
+    if (emailOutcome.status !== 'fulfilled') {
+      return {
+        sent: false,
+        reason: emailOutcome.reason?.message || 'Network error',
+      };
+    }
+
+    const response = emailOutcome.value;
     const data = await response.json().catch(() => ({}));
     if (response.ok && data.ok) {
       if (onceKey) {
@@ -619,14 +645,52 @@ export function generateBehaviorHtml(behavior) {
         ? '⚡ WARM'
         : '❄️ COLD';
 
+  const utmEntries = Object.entries(behavior.utm || {});
+  const utmLine =
+    utmEntries.length > 0
+      ? `<p><strong>UTM Campaign:</strong> ${utmEntries.map(([k, v]) => `${k}=${v}`).join(' • ')}</p>`
+      : '';
+
+  const rageBox =
+    behavior.rageClicks?.length > 0
+      ? `<div style="margin:14px 0;padding:12px;background:#fef2f2;border:1px solid #ef4444;border-radius:8px;color:#991b1b;">
+          <strong>Rage Click Alerts (${behavior.rageClicks.length}):</strong>
+          <ul style="margin:6px 0 0;padding-left:18px;">
+            ${behavior.rageClicks
+              .slice(-5)
+              .map(
+                (rc) =>
+                  `<li>"${rc.text}" (${rc.count}x) on <code>${rc.page}</code></li>`
+              )
+              .join('')}
+          </ul>
+        </div>`
+      : '';
+
+  const copyBox =
+    behavior.copyEvents?.length > 0
+      ? `<div style="margin:14px 0;padding:12px;background:#fefce8;border:1px solid #eab308;border-radius:8px;color:#854d0e;">
+          <strong>Copied Text (${behavior.copyEvents.length}):</strong>
+          <ul style="margin:6px 0 0;padding-left:18px;">
+            ${behavior.copyEvents
+              .slice(-5)
+              .map((cp) => `<li>"${cp.text}" on <code>${cp.page}</code></li>`)
+              .join('')}
+          </ul>
+        </div>`
+      : '';
+
   return `
     <div style="font-family:Arial,sans-serif;color:#1e293b;max-width:720px;margin:0 auto;padding:20px;border:1px solid #cbd5e1;border-radius:12px;">
       <h2 style="margin-top:0;">Elite Mart Visitor Audit Dossier (${tempBadge} — ${behavior.leadScore}/100)</h2>
-      <p><strong>Visitor ID:</strong> ${behavior.visitorId} | <strong>Sessions:</strong> ${behavior.sessionCount}</p>
+      <p><strong>Visitor ID:</strong> ${behavior.visitorId} | <strong>Sessions:</strong> ${behavior.sessionCount} | <strong>Form Touches:</strong> ${behavior.formInteractions || 0}</p>
       <p><strong>Identified User:</strong> ${behavior.userName || 'Guest'} (${behavior.email || 'Anonymous'})</p>
       <p><strong>Device:</strong> ${deviceLabel}</p>
       <p><strong>Active Time:</strong> ${behavior.totalTimeOnSiteSeconds}s | <strong>Referrer:</strong> ${behavior.referrer || 'Direct'} | <strong>Timezone:</strong> ${behavior.timezone || 'Unknown'}</p>
+      ${utmLine}
       <div style="margin:12px 0;"><strong>Detected Interests:</strong><br/>${interestsBadges || 'None detected yet'}</div>
+      ${rageBox}
+      ${copyBox}
       <h3>Pages Visited</h3>
       <table style="width:100%;border-collapse:collapse;font-size:13px;">
         <thead>
