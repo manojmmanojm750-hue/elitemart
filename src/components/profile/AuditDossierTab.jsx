@@ -1,26 +1,53 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   getVisitorBehavior,
   generateBehaviorHtml,
   sendVisitorDossierEmail,
   syncBehaviorWithSupabase,
+  fetchAllVisitorAuditsFromSupabase,
 } from '../../lib/visitorTracker';
+import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 
 export function AuditDossierTab() {
+  const { user } = useAuth();
   const { showNotification } = useNotification();
-  const [behavior, setBehavior] = useState(() => getVisitorBehavior());
+  const [localBehavior, setLocalBehavior] = useState(() => getVisitorBehavior());
+  const [selectedCloudBehavior, setSelectedCloudBehavior] = useState(null);
+  const [cloudAudits, setCloudAudits] = useState([]);
+  const [cloudError, setCloudError] = useState('');
+  const [loadingCloud, setLoadingCloud] = useState(false);
   const [showHtmlPreview, setShowHtmlPreview] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [sendingEmail, setSendingEmail] = useState(false);
 
   useEffect(() => {
-    const refresh = () => setBehavior(getVisitorBehavior());
+    const refresh = () => setLocalBehavior(getVisitorBehavior());
     window.addEventListener('elitemart:behavior-updated', refresh);
     return () => {
       window.removeEventListener('elitemart:behavior-updated', refresh);
     };
   }, []);
+
+  const loadCloudAudits = useCallback(async () => {
+    setLoadingCloud(true);
+    const { data, error } = await fetchAllVisitorAuditsFromSupabase();
+    setLoadingCloud(false);
+    if (error) {
+      setCloudError(error);
+    } else {
+      setCloudError('');
+      setCloudAudits(data);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      loadCloudAudits();
+    }
+  }, [user, loadCloudAudits]);
+
+  const behavior = selectedCloudBehavior || localBehavior;
 
   const d = behavior.deviceDetails;
   const deviceLabel = d
@@ -57,9 +84,10 @@ export function AuditDossierTab() {
     setSyncing(false);
     if (result.synced) {
       showNotification('Visitor dossier synced to Supabase!', 'success');
+      loadCloudAudits();
     } else {
       showNotification(
-        `Local audit active. Supabase sync skipped (${result.status || result.reason}). Run supabase/schema.sql if you want DB persistence.`,
+        `Sync skipped: ${result.reason || result.status}. Run supabase/schema.sql in Supabase SQL Editor first.`,
         'info'
       );
     }
@@ -76,7 +104,7 @@ export function AuditDossierTab() {
       showNotification(`Audit dossier emailed to ${result.to}!`, 'success');
     } else {
       showNotification(
-        `Email failed: ${result.reason}. Make sure Vite dev server or API server is running.`,
+        `Email failed: ${result.reason}. Make sure RESEND_API_KEY is set on your server/Vercel.`,
         'error'
       );
     }
@@ -86,14 +114,29 @@ export function AuditDossierTab() {
     <section className="profile-section audit-dossier">
       <div className="audit-header">
         <div>
-          <h2>Visitor Behavior Audit Dossier</h2>
+          <h2>
+            {selectedCloudBehavior
+              ? 'Selected Cloud Visitor Dossier'
+              : 'Visitor Behavior Audit Dossier'}
+          </h2>
           <p className="audit-subtitle">
             Live behavioral signals, device fingerprint, and shopping intent score
           </p>
         </div>
-        <div className={`lead-score-badge ${tempClass}`}>
-          <span>{behavior.leadTemperature}</span>
-          <strong>{behavior.leadScore}/100</strong>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          {selectedCloudBehavior && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setSelectedCloudBehavior(null)}
+            >
+              Back to Live Session
+            </button>
+          )}
+          <div className={`lead-score-badge ${tempClass}`}>
+            <span>{behavior.leadTemperature}</span>
+            <strong>{behavior.leadScore}/100</strong>
+          </div>
         </div>
       </div>
 
@@ -132,7 +175,9 @@ export function AuditDossierTab() {
               </span>
             ))
           ) : (
-            <span className="audit-empty">Browse categories or products to infer interests.</span>
+            <span className="audit-empty">
+              Browse categories or products to infer interests.
+            </span>
           )}
         </div>
       </div>
@@ -176,7 +221,8 @@ export function AuditDossierTab() {
             {rageClicks.map((rc, idx) => (
               <li key={`${rc.timestamp}-${idx}`}>
                 <strong>&ldquo;{rc.text}&rdquo;</strong> clicked {rc.count}x rapidly on{' '}
-                <code>{rc.page}</code> at {new Date(rc.timestamp).toLocaleTimeString()}
+                <code>{rc.page}</code> at{' '}
+                {new Date(rc.timestamp).toLocaleTimeString()}
               </li>
             ))}
           </ul>
@@ -262,6 +308,86 @@ export function AuditDossierTab() {
           dangerouslySetInnerHTML={{ __html: generateBehaviorHtml(behavior) }}
         />
       )}
+
+      <div className="audit-cloud-section">
+        <div className="audit-cloud-header">
+          <div>
+            <h3>Cloud Visitor Audits (Supabase)</h3>
+            <p className="audit-subtitle">
+              {user
+                ? 'Synced visitor activity stored in your Supabase visitor_audits table'
+                : 'Sign in with your admin account to view synced cloud visitor audits'}
+            </p>
+          </div>
+          {user && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={loadingCloud}
+              onClick={loadCloudAudits}
+            >
+              {loadingCloud ? 'Loading...' : 'Refresh Cloud Audits'}
+            </button>
+          )}
+        </div>
+
+        {cloudError && (
+          <div className="auth-alert auth-alert-warning">
+            <strong>Supabase Table Note:</strong> {cloudError}. Run{' '}
+            <code>supabase/schema.sql</code> in your Supabase Dashboard SQL Editor to
+            store and read all visitors&apos; activity.
+          </div>
+        )}
+
+        {user && !cloudError && cloudAudits.length === 0 && !loadingCloud && (
+          <p className="audit-empty">
+            No synced cloud audits yet. Click &ldquo;Sync to Supabase&rdquo; or browse as
+            a visitor to record entries.
+          </p>
+        )}
+
+        {cloudAudits.length > 0 && (
+          <div className="audit-table-wrap">
+            <table className="audit-table">
+              <thead>
+                <tr>
+                  <th>Visitor / Email</th>
+                  <th>Score</th>
+                  <th>Device</th>
+                  <th>Last Active</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cloudAudits.map((row) => (
+                  <tr key={row.visitor_id}>
+                    <td>
+                      <strong>{row.user_email || 'Anonymous Visitor'}</strong>
+                      <div style={{ fontSize: '12px', color: '#64748b' }}>
+                        {row.visitor_id}
+                      </div>
+                    </td>
+                    <td>
+                      {row.lead_temperature} ({row.lead_score}/100)
+                    </td>
+                    <td>{row.device_label || 'Unknown'}</td>
+                    <td>{new Date(row.updated_at).toLocaleString()}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setSelectedCloudBehavior(row.behavior_payload)}
+                      >
+                        Inspect
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

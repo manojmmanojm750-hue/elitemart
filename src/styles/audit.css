@@ -287,3 +287,18 @@
     color: var(--text-secondary);
     text-decoration: underline;
 }
+
+.audit-cloud-section {
+    margin-top: 32px;
+    padding-top: 24px;
+    border-top: 1px solid var(--border);
+}
+
+.audit-cloud-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+}

@@ -71,6 +71,9 @@ create policy "Anyone can upsert visitor audits"
   on public.visitor_audits for update
   using (true);
 
-create policy "Authenticated users can read own visitor audits"
+create policy "Authenticated users can read own or admin all visitor audits"
   on public.visitor_audits for select
-  using (auth.uid() = user_id);
+  using (
+    auth.uid() = user_id
+    or (auth.jwt() ->> 'email') = 'manojmmanojm750@gmail.com'
+  );

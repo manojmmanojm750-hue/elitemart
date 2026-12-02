@@ -28,15 +28,19 @@ export function VisitorBehaviorTracker() {
     initDeviceAndAttribution();
   }, []);
 
-  // 2. Link authenticated Google user identity to visitor dossier & send dossier once
+  // 2. Link authenticated user identity, sync to Supabase & send dossier once
   useEffect(() => {
     if (user) {
       linkAuthenticatedUser(user);
+      syncBehaviorWithSupabase();
       if (user.email) {
         sendVisitorDossierEmail({
           email: user.email,
-          reason: 'Google Sign-In Verified',
-          onceKey: `google_${user.id}`,
+          reason:
+            user.provider === 'google'
+              ? 'Google Sign-In Verified'
+              : 'Email Account Verified',
+          onceKey: `auth_${user.id}`,
         });
       }
     }
@@ -57,6 +61,7 @@ export function VisitorBehaviorTracker() {
     currentPathRef.current = currentPath;
     pageEntryTimeRef.current = now;
     recordPageView(currentPath, document.title);
+    syncBehaviorWithSupabase();
   }, [currentPath]);
 
   // 4. Global click, scroll depth, copy, form focus & page unload listeners

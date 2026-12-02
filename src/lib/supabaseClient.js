@@ -10,18 +10,18 @@ const envKey = (
   import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
 )?.trim();
 
-const supabaseUrl =
+export const SUPABASE_URL =
   envUrl && !envUrl.includes('your-project-ref') ? envUrl : DEFAULT_SUPABASE_URL;
 
-const supabaseAnonKey =
+export const SUPABASE_ANON_KEY =
   envKey && envKey !== 'your-supabase-anon-key'
     ? envKey
     : DEFAULT_SUPABASE_PUBLISHABLE_KEY;
 
-export const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+export const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
 export const supabase = isSupabaseConfigured
-  ? createClient(supabaseUrl, supabaseAnonKey, {
+  ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       auth: {
         autoRefreshToken: true,
         persistSession: true,

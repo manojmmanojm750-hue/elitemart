@@ -1,4 +1,9 @@
-import { isSupabaseConfigured } from '../lib/supabaseClient';
+import {
+  isSupabaseConfigured,
+  SUPABASE_URL,
+  SUPABASE_ANON_KEY,
+  supabase,
+} from './supabaseClient';
 
 const BEHAVIOR_STORAGE_KEY = 'elitemart_visitor_behavior';
 const VISITOR_ID_KEY = 'elitemart_vid';
@@ -645,28 +650,30 @@ export async function syncBehaviorWithSupabase({ keepalive = false } = {}) {
     return { synced: false, reason: 'Supabase not configured' };
   }
 
-  const supabaseUrl = import.meta.env.VITE_SUPABASE_URL?.trim();
-  const supabaseKey = (
-    import.meta.env.VITE_SUPABASE_ANON_KEY ||
-    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
-  )?.trim();
-
-  if (!supabaseUrl || !supabaseKey) {
-    return { synced: false, reason: 'Missing Supabase credentials' };
-  }
-
   const behavior = getVisitorBehavior();
+
+  let bearerToken = SUPABASE_ANON_KEY;
+  if (supabase && !keepalive) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.access_token) {
+        bearerToken = data.session.access_token;
+      }
+    } catch {
+      // Fallback to anon key
+    }
+  }
 
   try {
     const response = await fetch(
-      `${supabaseUrl}/rest/v1/visitor_audits?on_conflict=visitor_id`,
+      `${SUPABASE_URL}/rest/v1/visitor_audits?on_conflict=visitor_id`,
       {
         method: 'POST',
         keepalive,
         headers: {
           'Content-Type': 'application/json',
-          apikey: supabaseKey,
-          Authorization: `Bearer ${supabaseKey}`,
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${bearerToken}`,
           Prefer: 'resolution=merge-duplicates,return=minimal',
         },
         body: JSON.stringify({
@@ -684,8 +691,38 @@ export async function syncBehaviorWithSupabase({ keepalive = false } = {}) {
       }
     );
 
-    return { synced: response.ok, status: response.status };
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      return {
+        synced: false,
+        status: response.status,
+        reason: errText || `HTTP ${response.status}`,
+      };
+    }
+
+    return { synced: true, status: response.status };
   } catch (err) {
     return { synced: false, reason: err?.message || 'Sync error' };
+  }
+}
+
+export async function fetchAllVisitorAuditsFromSupabase() {
+  if (!isSupabaseConfigured || !supabase) {
+    return { data: [], error: 'Supabase not configured' };
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('visitor_audits')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(50);
+
+    if (error) {
+      return { data: [], error: error.message };
+    }
+    return { data: data || [], error: null };
+  } catch (err) {
+    return { data: [], error: err?.message || 'Failed to load audits' };
   }
 }
