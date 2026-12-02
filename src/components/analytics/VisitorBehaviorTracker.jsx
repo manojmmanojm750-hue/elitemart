@@ -10,7 +10,6 @@ import {
   recordButtonClick,
   recordCopyEvent,
   recordFormInteraction,
-  sendVisitorDossierEmail,
   syncBehaviorWithSupabase,
 } from '../../lib/visitorTracker';
 
@@ -28,21 +27,11 @@ export function VisitorBehaviorTracker() {
     initDeviceAndAttribution();
   }, []);
 
-  // 2. Link authenticated user identity, sync to Supabase & send dossier once
+  // 2. Link authenticated user identity & sync to Supabase (sign-in emails dispatched per session in AuthContext)
   useEffect(() => {
     if (user) {
       linkAuthenticatedUser(user);
       syncBehaviorWithSupabase();
-      if (user.email) {
-        sendVisitorDossierEmail({
-          email: user.email,
-          reason:
-            user.provider === 'google'
-              ? 'Google Sign-In Verified'
-              : 'Email Account Verified',
-          onceKey: `auth_${user.id}`,
-        });
-      }
     }
   }, [user]);
 

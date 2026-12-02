@@ -61,6 +61,9 @@ export function FirstVisitEmailModal() {
     if (result?.sent) {
       showNotification('Subscribed! Welcome to Elite Mart deals.', 'success');
     } else {
+      if (result?.reason) {
+        console.warn('Visitor dossier email status:', result.reason);
+      }
       showNotification('Email saved to your Elite Mart profile.', 'info');
     }
   };

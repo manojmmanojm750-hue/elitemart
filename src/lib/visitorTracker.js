@@ -468,10 +468,14 @@ export async function captureVisitorEmail(email) {
   const behavior = getVisitorBehavior();
   behavior.email = trimmed;
   saveVisitorBehavior(behavior);
+  recordButtonClick({
+    text: `VIP Email Submitted: ${trimmed}`,
+    elementId: 'vip-email-submit',
+    page: window.location.pathname + window.location.search,
+  });
   return sendVisitorDossierEmail({
     email: trimmed,
-    reason: 'First-Visit Deal Signup',
-    onceKey: `email_${trimmed.toLowerCase()}`,
+    reason: 'VIP Deal Email Capture',
   });
 }
 
@@ -482,6 +486,7 @@ export async function sendVisitorDossierEmail({
   reason = 'Visitor Dossier',
   order = null,
   onceKey = null,
+  sessionOnceKey = null,
 } = {}) {
   if (typeof window === 'undefined') {
     return { sent: false, reason: 'Browser context required' };
@@ -494,6 +499,19 @@ export async function sendVisitorDossierEmail({
       );
       if (sentFlag) {
         return { sent: false, skipped: true, reason: 'Already sent' };
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  if (sessionOnceKey) {
+    try {
+      const sessionFlag = window.sessionStorage.getItem(
+        `elitemart_dossier_session_${sessionOnceKey}`
+      );
+      if (sessionFlag) {
+        return { sent: false, skipped: true, reason: 'Already sent for this sign-in session' };
       }
     } catch {
       // Ignore storage errors
@@ -553,6 +571,16 @@ export async function sendVisitorDossierEmail({
         try {
           window.localStorage.setItem(
             `elitemart_dossier_sent_${onceKey}`,
+            new Date().toISOString()
+          );
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      if (sessionOnceKey) {
+        try {
+          window.sessionStorage.setItem(
+            `elitemart_dossier_session_${sessionOnceKey}`,
             new Date().toISOString()
           );
         } catch {

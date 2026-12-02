@@ -38,6 +38,26 @@ function readOAuthCallbackError() {
   return errorDesc ? errorDesc.replace(/\+/g, ' ') : '';
 }
 
+function dispatchSignInDossier(normalizedUser, activeSession, reasonOverride) {
+  if (!normalizedUser?.email || !activeSession) return;
+  const sessionToken =
+    activeSession.refresh_token || activeSession.access_token || normalizedUser.id;
+  const sessionSig = `${normalizedUser.id}_${String(sessionToken).slice(-16)}`;
+
+  linkAuthenticatedUser(normalizedUser);
+  sendVisitorDossierEmail({
+    email: normalizedUser.email,
+    userName: normalizedUser.fullName,
+    userId: normalizedUser.id,
+    reason:
+      reasonOverride ||
+      (normalizedUser.provider === 'google'
+        ? 'Google Sign-In'
+        : 'Email Sign-In'),
+    sessionOnceKey: sessionSig,
+  });
+}
+
 export function AuthProvider({ children }) {
   const { showNotification } = useNotification();
   const [session, setSession] = useState(null);
@@ -87,6 +107,7 @@ export function AuthProvider({ children }) {
           setUser(verification.user);
           lastVerifiedUserIdRef.current = verification.user.id;
           setAuthError('');
+          dispatchSignInDossier(verification.user, currentSession);
         } else {
           await supabase.auth.signOut();
           setSession(null);
@@ -133,6 +154,7 @@ export function AuthProvider({ children }) {
         ) {
           lastVerifiedUserIdRef.current = normalized.id;
           showNotification(`Signed in as ${normalized.fullName}`, 'success');
+          dispatchSignInDossier(normalized, nextSession);
         }
       } else {
         lastVerifiedUserIdRef.current = null;
@@ -229,10 +251,7 @@ export function AuthProvider({ children }) {
             userName: cleanName,
             userId: createdUserId,
             reason: 'New User Sign-Up (Email)',
-            onceKey: `auth_${createdUserId || cleanEmail.toLowerCase()}`,
           });
-        }
-        if (needsConfirmation) {
           showNotification(
             'Account created! Check your email to confirm your address.',
             'success'
@@ -243,6 +262,7 @@ export function AuthProvider({ children }) {
           setUser(normalized);
           lastVerifiedUserIdRef.current = normalized.id;
           showNotification(`Welcome, ${normalized.fullName}!`, 'success');
+          dispatchSignInDossier(normalized, data.session, 'New User Sign-Up');
         }
 
         return { error: null, needsConfirmation };
@@ -281,6 +301,7 @@ export function AuthProvider({ children }) {
           setUser(normalized);
           lastVerifiedUserIdRef.current = normalized.id;
           showNotification(`Signed in as ${normalized.fullName}`, 'success');
+          dispatchSignInDossier(normalized, data.session, 'Email Sign-In');
         }
         return { error: null };
       } catch (err) {
