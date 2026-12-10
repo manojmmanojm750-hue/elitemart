@@ -21,10 +21,14 @@ function visitorApiMiddlewarePlugin() {
         req.on('end', async () => {
           try {
             const body = raw ? JSON.parse(raw) : {};
-            const result = await handleVisitorApiRequest(body, {
-              ...process.env,
-              ...env,
-            });
+            const result = await handleVisitorApiRequest(
+              body,
+              {
+                ...process.env,
+                ...env,
+              },
+              { headers: req.headers }
+            );
             res.statusCode = result.status;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify(result.payload));

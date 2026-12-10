@@ -37,7 +37,9 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/api/visitors' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req);
-      const result = await handleVisitorApiRequest(body, process.env);
+      const result = await handleVisitorApiRequest(body, process.env, {
+        headers: req.headers,
+      });
       res.writeHead(result.status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(result.payload));
     } catch (err) {

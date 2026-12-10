@@ -11,6 +11,7 @@ import {
   recordCopyEvent,
   recordFormInteraction,
   syncBehaviorWithSupabase,
+  sendAutoSessionDossier,
 } from '../../lib/visitorTracker';
 
 export function VisitorBehaviorTracker() {
@@ -53,9 +54,16 @@ export function VisitorBehaviorTracker() {
     syncBehaviorWithSupabase();
   }, [currentPath]);
 
-  // 4. Global click, scroll depth, copy, form focus & page unload listeners
+  // 4. Global click, scroll depth, copy, form focus, idle & page unload listeners
   useEffect(() => {
-    const flushDurationAndSync = () => {
+    const IDLE_TIMEOUT_MS = 60000;
+    let idleTimerId = null;
+
+    const flushDurationAndSync = ({
+      reason = 'Visitor Session Exit',
+      useBeacon = false,
+      sendEmail = true,
+    } = {}) => {
       const now = Date.now();
       const elapsedSeconds = Math.round((now - pageEntryTimeRef.current) / 1000);
       if (elapsedSeconds > 0 && currentPathRef.current) {
@@ -63,14 +71,47 @@ export function VisitorBehaviorTracker() {
         pageEntryTimeRef.current = now;
       }
       syncBehaviorWithSupabase({ keepalive: true });
+      if (sendEmail) {
+        sendAutoSessionDossier({ reason, useBeacon });
+      }
     };
+
+    const resetIdleTimer = () => {
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+      }
+      idleTimerId = window.setTimeout(() => {
+        if (document.visibilityState === 'visible') {
+          flushDurationAndSync({
+            reason: 'Visitor Idle Session Summary',
+            useBeacon: false,
+            sendEmail: true,
+          });
+        }
+      }, IDLE_TIMEOUT_MS);
+    };
+
+    resetIdleTimer();
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        flushDurationAndSync();
+        flushDurationAndSync({
+          reason: 'Visitor Tab Hidden / Exit',
+          useBeacon: true,
+          sendEmail: true,
+        });
       } else if (document.visibilityState === 'visible') {
         pageEntryTimeRef.current = Date.now();
+        resetIdleTimer();
       }
+    };
+
+    const handlePageExit = () => {
+      flushDurationAndSync({
+        reason: 'Visitor Page Unload',
+        useBeacon: true,
+        sendEmail: true,
+      });
     };
 
     const handleClick = (e) => {
@@ -107,10 +148,12 @@ export function VisitorBehaviorTracker() {
         targetUrl,
         page: currentPathRef.current || window.location.pathname,
       });
+      resetIdleTimer();
     };
 
     let scrollRafId = null;
     const handleScroll = () => {
+      resetIdleTimer();
       if (scrollRafId !== null) return;
       scrollRafId = window.requestAnimationFrame(() => {
         scrollRafId = null;
@@ -132,6 +175,7 @@ export function VisitorBehaviorTracker() {
       if (selected.trim()) {
         recordCopyEvent(selected, currentPathRef.current);
       }
+      resetIdleTimer();
     };
 
     const handleFocusIn = (e) => {
@@ -143,22 +187,32 @@ export function VisitorBehaviorTracker() {
           recordFormInteraction();
         }
       }
+      resetIdleTimer();
     };
 
-    window.addEventListener('beforeunload', flushDurationAndSync);
+    window.addEventListener('beforeunload', handlePageExit);
+    window.addEventListener('pagehide', handlePageExit);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('click', handleClick, { capture: true });
     window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('keydown', resetIdleTimer, { passive: true });
+    window.addEventListener('touchstart', resetIdleTimer, { passive: true });
     document.addEventListener('copy', handleCopy);
     document.addEventListener('focusin', handleFocusIn);
 
     return () => {
-      window.removeEventListener('beforeunload', flushDurationAndSync);
+      window.removeEventListener('beforeunload', handlePageExit);
+      window.removeEventListener('pagehide', handlePageExit);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('click', handleClick, { capture: true });
       window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('keydown', resetIdleTimer);
+      window.removeEventListener('touchstart', resetIdleTimer);
       document.removeEventListener('copy', handleCopy);
       document.removeEventListener('focusin', handleFocusIn);
+      if (idleTimerId !== null) {
+        window.clearTimeout(idleTimerId);
+      }
       if (scrollRafId !== null) {
         window.cancelAnimationFrame(scrollRafId);
       }

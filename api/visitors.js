@@ -9,7 +9,9 @@ export default async function handler(req, res) {
   try {
     const body =
       typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {};
-    const result = await handleVisitorApiRequest(body, process.env);
+    const result = await handleVisitorApiRequest(body, process.env, {
+      headers: req.headers,
+    });
     res.status(result.status).json(result.payload);
   } catch (err) {
     res

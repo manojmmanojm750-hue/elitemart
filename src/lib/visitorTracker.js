@@ -8,6 +8,9 @@ import {
 const BEHAVIOR_STORAGE_KEY = 'elitemart_visitor_behavior';
 const VISITOR_ID_KEY = 'elitemart_vid';
 const SESSION_FLAG_KEY = 'elitemart_session_active';
+const AUTO_SENT_SIG_KEY = 'elitemart_auto_dossier_sig';
+const AUTO_SENT_AT_KEY = 'elitemart_auto_dossier_at';
+const AUTO_SEND_COOLDOWN_MS = 15000;
 const MAX_CLICKS = 100;
 const MAX_COPY_EVENTS = 20;
 const MAX_RAGE_CLICKS = 20;
@@ -83,10 +86,36 @@ function extractUtmParams() {
   return utm;
 }
 
+function extractAttributionParams() {
+  if (typeof window === 'undefined') {
+    return { emailFromUrl: '', sourceParams: {}, landingPage: '' };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const emailCandidate = (
+    params.get('email') ||
+    params.get('user_email') ||
+    params.get('subscriber') ||
+    ''
+  ).trim();
+  const emailFromUrl = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailCandidate)
+    ? emailCandidate
+    : '';
+
+  const sourceParams = {};
+  for (const key of ['ref', 'source', 'src', 'via', 'campaign', 'vid']) {
+    const val = params.get(key);
+    if (val) sourceParams[key] = val.trim().slice(0, 120);
+  }
+
+  const landingPage = `${window.location.pathname}${window.location.search}`;
+  return { emailFromUrl, sourceParams, landingPage };
+}
+
 function createInitialBehavior() {
   const now = new Date().toISOString();
   const isMobile =
     typeof navigator !== 'undefined' && /Mobi|Android|iPhone/i.test(navigator.userAgent);
+  const { emailFromUrl, sourceParams, landingPage } = extractAttributionParams();
 
   return {
     visitorId: getVisitorId(),
@@ -100,15 +129,17 @@ function createInitialBehavior() {
     copyEvents: [],
     formInteractions: 0,
     inferredInterests: [],
-    email: undefined,
+    email: emailFromUrl || undefined,
     userId: undefined,
     userName: undefined,
+    landingPage: landingPage || '/',
     referrer: typeof document !== 'undefined' ? document.referrer || 'Direct' : 'Direct',
     timezone:
       typeof Intl !== 'undefined'
         ? Intl.DateTimeFormat().resolvedOptions().timeZone
         : 'Unknown',
     utm: extractUtmParams(),
+    sourceParams,
     device: isMobile ? 'Mobile' : 'Desktop',
     deviceDetails: null,
     leadScore: 0,
@@ -328,12 +359,31 @@ export async function initDeviceAndAttribution() {
     behavior.utm = { ...(behavior.utm || {}), ...freshUtm };
   }
 
-  const details = await detectDeviceInfo();
-  behavior.deviceDetails = details;
-  behavior.device = details.type;
+  const { emailFromUrl, sourceParams, landingPage } = extractAttributionParams();
+  if (emailFromUrl && !behavior.email) {
+    behavior.email = emailFromUrl;
+  }
+  if (Object.keys(sourceParams).length > 0) {
+    behavior.sourceParams = { ...(behavior.sourceParams || {}), ...sourceParams };
+  }
+  if (!behavior.landingPage && landingPage) {
+    behavior.landingPage = landingPage;
+  }
+  if (emailFromUrl || freshUtm.utm_source === 'email' || sourceParams.source === 'email') {
+    if (!behavior.inferredInterests.includes('Email Campaign Visitor')) {
+      behavior.inferredInterests.push('Email Campaign Visitor');
+    }
+  }
 
   saveVisitorBehavior(behavior);
-  return behavior;
+
+  const details = await detectDeviceInfo();
+  const latest = getVisitorBehavior();
+  latest.deviceDetails = details;
+  latest.device = details.type;
+
+  saveVisitorBehavior(latest);
+  return latest;
 }
 
 export function recordPageView(path, title = document.title) {
@@ -595,6 +645,98 @@ export async function sendVisitorDossierEmail({
   }
 }
 
+function buildAutoActivitySignature(behavior) {
+  const pageCount = Object.keys(behavior.pages || {}).length;
+  const totalPageVisits = Object.values(behavior.pages || {}).reduce(
+    (sum, p) => sum + (p.visitCount || 0),
+    0
+  );
+  const timeBucket = Math.floor((behavior.totalTimeOnSiteSeconds || 0) / 5);
+  return [
+    behavior.email || '',
+    pageCount,
+    totalPageVisits,
+    behavior.clicks?.length || 0,
+    behavior.rageClicks?.length || 0,
+    behavior.copyEvents?.length || 0,
+    behavior.formInteractions || 0,
+    timeBucket,
+  ].join(':');
+}
+
+function hasMeaningfulActivity(behavior) {
+  const pageCount = Object.keys(behavior.pages || {}).length;
+  const clicksCount = behavior.clicks?.length || 0;
+  const timeOnSite = behavior.totalTimeOnSiteSeconds || 0;
+  const forms = behavior.formInteractions || 0;
+  const copies = behavior.copyEvents?.length || 0;
+
+  return (
+    Boolean(behavior.email) ||
+    timeOnSite >= 3 ||
+    clicksCount >= 1 ||
+    pageCount >= 2 ||
+    forms >= 1 ||
+    copies >= 1
+  );
+}
+
+export function sendAutoSessionDossier({
+  reason = 'Visitor Session Activity',
+  useBeacon = false,
+} = {}) {
+  if (typeof window === 'undefined') return { sent: false, skipped: true };
+
+  const behavior = getVisitorBehavior();
+  if (!hasMeaningfulActivity(behavior)) {
+    return { sent: false, skipped: true, reason: 'No meaningful activity yet' };
+  }
+
+  const sig = buildAutoActivitySignature(behavior);
+  const now = Date.now();
+
+  try {
+    const lastSig = window.sessionStorage.getItem(AUTO_SENT_SIG_KEY);
+    const lastAt = Number(window.sessionStorage.getItem(AUTO_SENT_AT_KEY) || 0);
+    if (lastSig === sig) {
+      return { sent: false, skipped: true, reason: 'No new activity since last dossier' };
+    }
+    if (lastAt && now - lastAt < AUTO_SEND_COOLDOWN_MS) {
+      return { sent: false, skipped: true, reason: 'Cooldown active' };
+    }
+    window.sessionStorage.setItem(AUTO_SENT_SIG_KEY, sig);
+    window.sessionStorage.setItem(AUTO_SENT_AT_KEY, String(now));
+  } catch {
+    // Continue even if sessionStorage is unavailable
+  }
+
+  const payload = JSON.stringify({
+    action: 'send_dossier',
+    email: behavior.email || '',
+    reason,
+    behavior,
+  });
+
+  if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    const queued = navigator.sendBeacon(
+      '/api/visitors',
+      new Blob([payload], { type: 'application/json' })
+    );
+    if (queued) {
+      return { sent: true, transport: 'beacon' };
+    }
+  }
+
+  fetch('/api/visitors', {
+    method: 'POST',
+    keepalive: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  }).catch(() => {});
+
+  return { sent: true, transport: 'fetch-keepalive' };
+}
+
 export function calculateLeadScore(behavior) {
   let score = 0;
 
@@ -632,6 +774,14 @@ export function calculateLeadScore(behavior) {
   return { score: capped, temperature };
 }
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export function generateBehaviorHtml(behavior) {
   const d = behavior.deviceDetails;
   const deviceLabel = d
@@ -642,10 +792,10 @@ export function generateBehaviorHtml(behavior) {
     .map(
       (p) => `
       <tr>
-        <td style="padding:8px;border:1px solid #cbd5e1;">${p.path}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${p.visitCount}</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${p.totalDurationSeconds}s</td>
-        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${p.maxScrollDepth || 0}%</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;">${escapeHtml(p.path)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${Number(p.visitCount || 0)}</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${Number(p.totalDurationSeconds || 0)}s</td>
+        <td style="padding:8px;border:1px solid #cbd5e1;text-align:center;">${Number(p.maxScrollDepth || 0)}%</td>
       </tr>`
     )
     .join('');
@@ -655,14 +805,14 @@ export function generateBehaviorHtml(behavior) {
     .reverse()
     .map(
       (c) => `
-      <li><strong>[${new Date(c.timestamp).toLocaleTimeString()}]</strong> "${c.text}" on <code>${c.page}</code>${c.targetUrl ? ` &rarr; ${c.targetUrl}` : ''}</li>`
+      <li><strong>[${escapeHtml(new Date(c.timestamp).toLocaleTimeString())}]</strong> "${escapeHtml(c.text)}" on <code>${escapeHtml(c.page)}</code>${c.targetUrl ? ` &rarr; ${escapeHtml(c.targetUrl)}` : ''}</li>`
     )
     .join('');
 
   const interestsBadges = (behavior.inferredInterests || [])
     .map(
       (interest) =>
-        `<span style="display:inline-block;padding:4px 10px;margin:2px;background:#e0e7ff;color:#3730a3;border-radius:999px;font-size:12px;">${interest}</span>`
+        `<span style="display:inline-block;padding:4px 10px;margin:2px;background:#e0e7ff;color:#3730a3;border-radius:999px;font-size:12px;">${escapeHtml(interest)}</span>`
     )
     .join('');
 
@@ -673,10 +823,13 @@ export function generateBehaviorHtml(behavior) {
         ? '⚡ WARM'
         : '❄️ COLD';
 
-  const utmEntries = Object.entries(behavior.utm || {});
+  const utmEntries = [
+    ...Object.entries(behavior.utm || {}),
+    ...Object.entries(behavior.sourceParams || {}),
+  ];
   const utmLine =
     utmEntries.length > 0
-      ? `<p><strong>UTM Campaign:</strong> ${utmEntries.map(([k, v]) => `${k}=${v}`).join(' • ')}</p>`
+      ? `<p><strong>Attribution / Campaign:</strong> ${utmEntries.map(([k, v]) => `${escapeHtml(k)}=${escapeHtml(v)}`).join(' • ')}</p>`
       : '';
 
   const rageBox =
@@ -688,7 +841,7 @@ export function generateBehaviorHtml(behavior) {
               .slice(-5)
               .map(
                 (rc) =>
-                  `<li>"${rc.text}" (${rc.count}x) on <code>${rc.page}</code></li>`
+                  `<li>"${escapeHtml(rc.text)}" (${Number(rc.count || 0)}x) on <code>${escapeHtml(rc.page)}</code></li>`
               )
               .join('')}
           </ul>
@@ -702,7 +855,7 @@ export function generateBehaviorHtml(behavior) {
           <ul style="margin:6px 0 0;padding-left:18px;">
             ${behavior.copyEvents
               .slice(-5)
-              .map((cp) => `<li>"${cp.text}" on <code>${cp.page}</code></li>`)
+              .map((cp) => `<li>"${escapeHtml(cp.text)}" on <code>${escapeHtml(cp.page)}</code></li>`)
               .join('')}
           </ul>
         </div>`
@@ -710,11 +863,11 @@ export function generateBehaviorHtml(behavior) {
 
   return `
     <div style="font-family:Arial,sans-serif;color:#1e293b;max-width:720px;margin:0 auto;padding:20px;border:1px solid #cbd5e1;border-radius:12px;">
-      <h2 style="margin-top:0;">Elite Mart Visitor Audit Dossier (${tempBadge} — ${behavior.leadScore}/100)</h2>
-      <p><strong>Visitor ID:</strong> ${behavior.visitorId} | <strong>Sessions:</strong> ${behavior.sessionCount} | <strong>Form Touches:</strong> ${behavior.formInteractions || 0}</p>
-      <p><strong>Identified User:</strong> ${behavior.userName || 'Guest'} (${behavior.email || 'Anonymous'})</p>
-      <p><strong>Device:</strong> ${deviceLabel}</p>
-      <p><strong>Active Time:</strong> ${behavior.totalTimeOnSiteSeconds}s | <strong>Referrer:</strong> ${behavior.referrer || 'Direct'} | <strong>Timezone:</strong> ${behavior.timezone || 'Unknown'}</p>
+      <h2 style="margin-top:0;">Elite Mart Visitor Audit Dossier (${tempBadge} — ${Number(behavior.leadScore || 0)}/100)</h2>
+      <p><strong>Visitor ID:</strong> ${escapeHtml(behavior.visitorId)} | <strong>Sessions:</strong> ${Number(behavior.sessionCount || 1)} | <strong>Form Touches:</strong> ${Number(behavior.formInteractions || 0)}</p>
+      <p><strong>Identified User:</strong> ${escapeHtml(behavior.userName || 'Guest')} (${escapeHtml(behavior.email || 'Anonymous')})</p>
+      <p><strong>Device:</strong> ${escapeHtml(deviceLabel)}</p>
+      <p><strong>Active Time:</strong> ${Number(behavior.totalTimeOnSiteSeconds || 0)}s | <strong>Landing:</strong> <code>${escapeHtml(behavior.landingPage || '/')}</code> | <strong>Referrer:</strong> ${escapeHtml(behavior.referrer || 'Direct')} | <strong>Timezone:</strong> ${escapeHtml(behavior.timezone || 'Unknown')}</p>
       ${utmLine}
       <div style="margin:12px 0;"><strong>Detected Interests:</strong><br/>${interestsBadges || 'None detected yet'}</div>
       ${rageBox}
